@@ -6,7 +6,7 @@
 cgclassify \- move running task(s) to given cgroups
 
 .SH SYNOPSIS
-\fBcgclassify\fR [\fB-b\fR] [\fB-g\fR <\fIcontrollers>:<path\fR>] [--sticky | --cancel-sticky] <\fIpidlist\fR>
+\fBcgclassify\fR [\fB-b\fR] [\fB-R\fR] [\fB-g\fR <\fIcontrollers>:<path\fR>] [--sticky | --cancel-sticky] <\fIpidlist\fR>
 
 .SH DESCRIPTION
 this command moves processes defined by the list
@@ -43,6 +43,15 @@ control group based on \fB/etc/cgrules.conf\fR.
 .B -r
 Replaces systemd scope's idle process with the
 \fBfirst process\fR of the list of process (\fBpidlist\fR).
+
+.TP
+.B -R
+moves, recursively, also all the descendants of the processes in the
+\fBpidlist\fR. They are found by walking
+\fB/proc/<pid>/task/<tid>/children\fR, which needs a kernel built with
+\fBCONFIG_PROC_CHILDREN\fR. The walk is not atomic, a descendant that
+exits or is reparented while it runs can be reported as an error or missed.
+\fB--sticky\fR and \fB--cancel-sticky\fR are applied to the descendants too.
 
 .TP
 .B --sticky
@@ -87,6 +96,11 @@ moves process with pid number 1234 to control groups based on
 moves process with pid number 1234 to control group student in cpu hierarchy.
 The daemon of service cgred does not change cgroups of pid 1234 and its children
 (based on \fB/etc/cgrules.conf\fR).
+
+.TP
+.B cgclassify -R -g cpu:student 1234
+moves process with pid number 1234 and all its descendants to control group
+student in cpu hierarchy.
 
 .SH SEE ALSO
 cgrules.conf (5), cgexec (1)
