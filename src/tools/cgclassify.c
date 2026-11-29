@@ -19,6 +19,7 @@
 #include <limits.h>
 #include <unistd.h>
 #include <getopt.h>
+#include <dirent.h>
 #include <signal.h>
 #include <errno.h>
 #include <stdio.h>
@@ -58,6 +59,7 @@ static void usage(int status, const char *program_name)
 	info("  --cancel-sticky		cgred daemon change pidlist and children tasks\n");
 	info("  --sticky			cgred daemon does not change ");
 	info("pidlist and children tasks\n");
+	info("  -R				Move all children tasks immediately into control group\n");
 #ifdef WITH_SYSTEMD
 	info("  -b				Ignore default systemd delegate hierarchy\n");
 	info("  -r				Replace the default idle_thread spawned ");
@@ -125,6 +127,54 @@ out:
 	return ret;
 }
 
+/*
+ * Move all the descendants of pid.
+ */
+static int change_group_children(pid_t pid, struct cgroup_group_spec *cgrp_list[],
+				 int cgrp_specified, int flag)
+{
+	struct dirent *task_dir = NULL;
+	FILE *children = NULL;
+	char path[TEMP_BUF];
+	pid_t child, tid;
+	int ret = 0;
+	DIR *dir;
+
+	snprintf(path, sizeof(path), "/proc/%d/task", pid);
+	dir = opendir(path);
+	/* process exited */
+	if (!dir)
+		return 0;
+
+	while ((task_dir = readdir(dir)) != NULL) {
+		tid = atoi(task_dir->d_name);
+		if (tid <= 0)
+			continue;
+
+		snprintf(path, sizeof(path), "/proc/%d/task/%d/children", pid, tid);
+		children = fopen(path, "re");
+		/* process exited */
+		if (!children)
+			continue;
+
+		while (fscanf(children, "%d", &child) == 1) {
+			if (flag && cgroup_register_unchanged_process(child, flag))
+				ret = 1;
+
+			if (cgrp_specified ? change_group_path(child, cgrp_list) :
+					     change_group_based_on_rule(child))
+				ret = 1;
+
+			if (change_group_children(child, cgrp_list, cgrp_specified, flag))
+				ret = 1;
+		}
+		fclose(children);
+	}
+	closedir(dir);
+
+	return ret;
+}
+
 static struct option longopts[] = {
 	{"sticky",		no_argument, NULL, 's'},
 	{"cancel-sticky",	no_argument, NULL, 'u'},
@@ -143,6 +193,7 @@ int main(int argc, char *argv[])
 	int cgrp_specified = 0;
 	pid_t scope_pid = -1;
 	int replace_idle = 0;
+	int recursive = 0;
 	int flag = 0;
 	char *endptr;
 	pid_t pid;
@@ -155,7 +206,7 @@ int main(int argc, char *argv[])
 
 	memset(cgrp_list, 0, sizeof(cgrp_list));
 #ifdef WITH_SYSTEMD
-	while ((c = getopt_long(argc, argv, "+g:shbr", longopts, NULL)) > 0) {
+	while ((c = getopt_long(argc, argv, "+g:shbrR", longopts, NULL)) > 0) {
 		switch (c) {
 		case 'b':
 			ignore_default_systemd_delegate_slice = 1;
@@ -164,7 +215,7 @@ int main(int argc, char *argv[])
 			replace_idle = 1;
 			break;
 #else
-	while ((c = getopt_long(argc, argv, "+g:sh", longopts, NULL)) > 0) {
+	while ((c = getopt_long(argc, argv, "+g:shR", longopts, NULL)) > 0) {
 		switch (c) {
 #endif
 		case 'h':
@@ -185,11 +236,20 @@ int main(int argc, char *argv[])
 		case 'u':
 			flag |= CGROUP_DAEMON_CANCEL_UNCHANGE_PROCESS;
 			break;
+		case 'R':
+			recursive = 1;
+			break;
 		default:
 			usage(1, argv[0]);
 			exit(EXIT_BADARGS);
 			break;
 		}
+	}
+
+	if (recursive && access("/proc/thread-self/children", F_OK)) {
+		err("%s: -R needs /proc/<pid>/task/<tid>/children ", argv[0]);
+		err("(CONFIG_PROC_CHILDREN)\n");
+		return 1;
 	}
 
 	/* Initialize libcg */
@@ -254,6 +314,14 @@ int main(int argc, char *argv[])
 			err("Failed to kill pid %u:%s\n", scope_pid, strerror(errno));
 			goto err;
 		}
+	}
+
+	/* the pidlist is moved by now, follow up with its descendants */
+	for (i = optind; recursive && i < argc; i++) {
+		pid = (pid_t) strtol(argv[i], &endptr, 10);
+		if (endptr[0] == '\0' &&
+		    change_group_children(pid, cgrp_list, cgrp_specified, flag))
+			exit_code = 1;
 	}
 
 	return exit_code;
